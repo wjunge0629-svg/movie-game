@@ -132,17 +132,71 @@ async function tmdb(path, query = {}) {
   cache.set(ck, data);
   return data;
 }
-async function searchMovies(q) {
-  const d = await tmdb('/search/movie', { query: q, include_adult: 'false' });
-  return (d.results || []).slice(0, 8).map((m) => ({
+// Lookup by what was typed. Only names that match it (exactly, or with a
+// small typo) come back, so the search never suggests ideas.
+function normName(t) {
+  return String(t).normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase()
+    .replace(/&/g, ' and ').replace(/^\s*(the|a|an)\s+/, '').replace(/[^a-z0-9]/g, '');
+}
+// Number of single-letter edits (add, remove, change, swap two letters) between two strings.
+function editDistance(a, b) {
+  const d = Array.from({ length: a.length + 1 }, (_, i) => [i, ...Array(b.length).fill(0)]);
+  for (let j = 1; j <= b.length; j++) d[0][j] = j;
+  for (let i = 1; i <= a.length; i++) {
+    for (let j = 1; j <= b.length; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + cost);
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) d[i][j] = Math.min(d[i][j], d[i - 2][j - 2] + 1);
+    }
+  }
+  return d[a.length][b.length];
+}
+// How many typos are forgiven: none for short names, 1 for medium, 2 for long.
+const typosAllowed = (len) => (len <= 4 ? 0 : len <= 9 ? 1 : 2);
+// 0 = exact match, 1 = close match (small typo), -1 = no match.
+function nameMatch(name, typed) {
+  const want = normName(typed);
+  if (!want) return -1;
+  const options = [normName(name)];
+  // Also accept just the part after a colon: "The Last Jedi" for "Star Wars: The Last Jedi".
+  const i = String(name).indexOf(':');
+  if (i > 0) options.push(normName(name.slice(i + 1)));
+  if (options.includes(want)) return 0;
+  // Numbers must be exactly right, so "Toy Story 2" never passes for "Toy Story 3".
+  const digits = (x) => x.replace(/\D/g, '');
+  return options.some((o) => o && digits(o) === digits(want) &&
+    editDistance(o, want) <= typosAllowed(Math.min(o.length, want.length))) ? 1 : -1;
+}
+// Search TMDB for what was typed. If that finds no exact match, also search the
+// longest words on their own, so a misspelled title or name can still be found.
+async function lookup(path, q, nameOf) {
+  const seen = new Map();
+  const run = async (query) => {
+    const d = await tmdb(path, { query, include_adult: 'false' });
+    for (const r of d.results || []) if (!seen.has(r.id)) seen.set(r.id, r);
+  };
+  await run(q);
+  const exact = () => [...seen.values()].filter((r) => nameMatch(nameOf(r), q) === 0);
+  if (!exact().length) {
+    // The two longest words, plus their first 4 letters (catches a typo later in the word).
+    const words = q.split(/\s+/).filter((w) => w.length >= 3).sort((a, b) => b.length - a.length).slice(0, 2);
+    const extra = new Set();
+    for (const w of words) { extra.add(w); if (w.length >= 5) extra.add(w.slice(0, 4)); }
+    extra.delete(q.trim());
+    await Promise.all([...extra].map(run));
+  }
+  const ex = exact();
+  if (ex.length) return ex;                    // exact matches win; near ones aren't shown
+  return [...seen.values()].filter((r) => nameMatch(nameOf(r), q) === 1);
+}
+async function findMovies(q) {
+  return (await lookup('/search/movie', q, (m) => m.title)).slice(0, 8).map((m) => ({
     kind: 'movie', id: m.id, name: m.title, year: (m.release_date || '').slice(0, 4) || null, img: m.poster_path || null,
   }));
 }
-async function searchActors(q) {
-  const d = await tmdb('/search/person', { query: q, include_adult: 'false' });
-  return (d.results || []).slice(0, 8).map((p) => ({
-    kind: 'actor', id: p.id, name: p.name, year: null, img: p.profile_path || null,
-    hint: (p.known_for || []).map((k) => k.title || k.name).filter(Boolean).slice(0, 2).join(', '),
+async function findActors(q) {
+  return (await lookup('/search/person', q, (p) => p.name)).slice(0, 8).map((p) => ({
+    kind: 'actor', id: p.id, name: p.name, year: null, img: p.profile_path || null, hint: null,
   }));
 }
 const movieDetails = (id) => tmdb('/movie/' + id, { append_to_response: 'credits' });
@@ -274,6 +328,7 @@ function rulesCard() {
     h('summary', { text: 'How to play' }),
     h('ol', {},
       h('li', { text: 'The starting player names any movie.' }),
+      h('li', { text: 'Type the full title or name and tap Check. Small typos are OK, but the app won’t suggest answers.' }),
       h('li', { text: 'After a movie, the next player names an actor or actress in it, or another movie that shares a key word with its title.' }),
       h('li', { text: 'After an actor or actress, the next player names another movie they were in.' }),
       h('li', { text: 'Plurals and other word forms match (Star = Stars, Kill = Killer, Man = Men). Numbers match too, written either way (2 = Two). Little words like “the”, “of”, “and” don’t count.' }),
@@ -328,11 +383,13 @@ function showGame(id) {
   el.notice = h('p', { class: 'notice' });
   el.modeRow = h('div', { class: 'modes' });
   el.prompt = h('h3', { class: 'prompt' });
-  el.search = h('input', { type: 'search', placeholder: 'Search…', autocomplete: 'off', enterkeyhint: 'search' });
+  el.search = h('input', { type: 'text', placeholder: 'Type the full name…', autocomplete: 'off', autocapitalize: 'words', spellcheck: 'false', enterkeyhint: 'go' });
+  el.checkBtn = h('button', { class: 'secondary check-btn', type: 'button', text: 'Check' });
+  el.searchRow = h('div', { class: 'search-row' }, el.search, el.checkBtn);
   el.results = h('ul', { class: 'results' });
   el.chosen = h('div', { class: 'chosen' });
   el.moveMsg = h('div', { class: 'move-msg' });
-  el.move = h('section', { class: 'card move' }, el.prompt, el.notice, el.modeRow, el.search, el.results, el.chosen, el.moveMsg);
+  el.move = h('section', { class: 'card move' }, el.prompt, el.notice, el.modeRow, el.searchRow, el.results, el.chosen, el.moveMsg);
   el.actions = h('section', { class: 'actions' });
   el.history = h('section', { class: 'card history' });
   frame(el.top, el.join, el.current, el.claim, el.move, el.actions, el.history, rulesCard());
@@ -342,23 +399,36 @@ function showGame(id) {
     catch (e) { showMoveMsg(e.message, 'error'); return null; }
   };
 
-  /* -- searching -- */
-  let searchTimer, searchSeq = 0;
+  /* -- looking up what was typed (no suggestions while typing) -- */
+  let lookSeq = 0;
   el.search.addEventListener('input', () => {
-    clearTimeout(searchTimer);
     S.pick = null; S.claimEntry = null; renderChosen(); showMoveMsg('');
-    const q = el.search.value.trim();
-    if (q.length < 2) { el.results.replaceChildren(); return; }
-    searchTimer = setTimeout(async () => {
-      const seq = ++searchSeq;
-      try {
-        const list = await (S.mode === 'actor' ? searchActors(q) : searchMovies(q));
-        if (seq !== searchSeq) return;
-        el.results.replaceChildren(...(list.length ? list.map(resultItem)
-          : [h('li', { class: 'empty', text: 'Nothing found. Check the spelling?' })]));
-      } catch (e) { if (seq === searchSeq) showMoveMsg(e.message, 'error'); }
-    }, 300);
+    el.results.replaceChildren();
   });
+  el.search.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); lookUp(); } });
+  el.checkBtn.addEventListener('click', lookUp);
+  async function lookUp() {
+    const q = el.search.value.trim();
+    S.pick = null; renderChosen(); showMoveMsg(''); el.results.replaceChildren();
+    if (q.length < 1) { el.search.focus(); return; }
+    const seq = ++lookSeq;
+    el.checkBtn.disabled = true; el.checkBtn.textContent = 'Checking…';
+    try {
+      const list = await (S.mode === 'actor' ? findActors(q) : findMovies(q));
+      if (seq !== lookSeq) return;
+      if (!list.length) {
+        showMoveMsg(S.mode === 'actor'
+          ? `Couldn’t find anyone named “${q}”. Check the spelling and use their full name.`
+          : `Couldn’t find a movie called “${q}”. Check the spelling and type the full title.`, 'error');
+      } else if (list.length === 1) {
+        choose(list[0]);
+      } else {
+        el.results.replaceChildren(h('li', { class: 'empty', text: S.mode === 'actor' ? 'More than one person has that name. Which one?' : 'More than one movie has that title. Which one?' }),
+          ...list.map(resultItem));
+      }
+    } catch (e) { if (seq === lookSeq) showMoveMsg(e.message, 'error'); }
+    finally { el.checkBtn.disabled = false; el.checkBtn.textContent = 'Check'; }
+  }
   function poster(item, cls) {
     return item.img ? h('img', { class: cls, src: IMG + item.img, alt: '', loading: 'lazy' })
       : h('div', { class: cls + ' no-img', text: item.kind === 'actor' ? '🎭' : '🎬' });
@@ -367,7 +437,7 @@ function showGame(id) {
     return h('li', {}, h('button', { class: 'result', type: 'button', onclick: () => choose(item) },
       poster(item, 'thumb'),
       h('span', { class: 'r-text' }, h('strong', { text: item.name }),
-        h('small', { text: item.kind === 'movie' ? (item.year || 'Year unknown') : (item.hint || 'Actor') }))));
+        h('small', { text: item.kind === 'movie' ? (item.year || 'Year unknown') : 'Actor / actress' }))));
   }
   function choose(item) {
     S.pick = item; S.claimEntry = null;
@@ -642,7 +712,7 @@ function showGame(id) {
       type: 'button', class: 'mode' + (S.mode === m ? ' on' : ''), text,
       onclick: () => { if (S.mode !== m) { S.mode = m; el.modeRow.dataset.key = ''; renderMove(); el.search.dispatchEvent(new Event('input')); el.search.focus(); } },
     })));
-    el.search.placeholder = S.mode === 'actor' ? 'Search for an actor or actress…' : 'Search for a movie…';
+    el.search.placeholder = S.mode === 'actor' ? 'Type their full name' : 'Type the full movie title';
   }
 
   function renderActions() {
